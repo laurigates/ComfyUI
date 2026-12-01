@@ -155,3 +155,110 @@ def test_prompt_worker_resumes_scan_once_the_queue_is_empty(monkeypatch) -> None
 
 def test_prompt_worker_keeps_scan_paused_while_prompts_are_queued(monkeypatch) -> None:
     assert _paused_when_the_worker_asks_for_the_next_prompt(monkeypatch, queued_after_first=1) == [True]
+
+
+class Clock:
+    def __init__(self, now: float = 0.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class IdleQueue:
+    """Hands out one prompt, then reports idle timeouts; each step moves the clock first."""
+
+    def __init__(self, clock: Clock, steps: list[float]) -> None:
+        self.clock = clock
+        # The clock after the prompt runs, then after each idle wait.
+        self.steps = list(steps)
+        self.timeouts: list[float | None] = []
+        self.handed_out = False
+
+    def get(self, timeout=None):
+        self.timeouts.append(timeout)
+        if not self.steps:
+            raise LoopEscape("prompt worker requested another item")
+        self.clock.now = self.steps.pop(0)
+        if not self.handed_out:
+            self.handed_out = True
+            return (0, "prompt-id", {}, {}, [], {}), 1
+        return None
+
+    def get_tasks_remaining(self) -> int:
+        return 0
+
+    def task_done(self, *args, **kwargs) -> None:
+        pass
+
+    def get_flags(self):
+        return {}
+
+
+class GcAssetManager(AssetManager):
+    def queue_output_scan(self) -> None:
+        pass
+
+
+def _run_idle_worker(monkeypatch, unload_after, steps):
+    monkeypatch.setattr(main.execution, "PromptExecutor", Executor)
+    monkeypatch.setattr(main.args, "unload_models_after_idle", unload_after)
+    clock = Clock()
+    monkeypatch.setattr(main.time, "perf_counter", clock)
+    monkeypatch.setattr(main.comfy.model_management, "soft_empty_cache", lambda *a, **k: None)
+    unloads: list[float] = []
+    monkeypatch.setattr(main.comfy.model_management, "unload_all_models", lambda: unloads.append(clock.now))
+    queue = IdleQueue(clock, steps)
+
+    with pytest.raises(LoopEscape):
+        main.prompt_worker(queue, Server(), GcAssetManager())
+
+    return queue, unloads
+
+
+def test_idle_unload_unloads_models_once_the_idle_time_has_passed(monkeypatch) -> None:
+    # Prompt ends at t=5; with GC due at t=15 and unload at t=65, the worker wakes for both.
+    queue, unloads = _run_idle_worker(monkeypatch, 60.0, [5.0, 15.0, 65.0, 2000.0])
+
+    assert unloads == [65.0]
+    # After the GC tick the worker waits only until the unload is due.
+    assert queue.timeouts[2] == pytest.approx(50.0)
+    # Once unloaded, nothing is pending: the worker goes back to its long wait.
+    assert queue.timeouts[3] == 1000.0
+
+
+def test_idle_unload_does_nothing_before_the_idle_time(monkeypatch) -> None:
+    _, unloads = _run_idle_worker(monkeypatch, 60.0, [5.0, 15.0, 30.0])
+
+    assert unloads == []
+
+
+def test_idle_unload_is_off_by_default(monkeypatch) -> None:
+    queue, unloads = _run_idle_worker(monkeypatch, None, [5.0, 15.0, 2000.0])
+
+    assert unloads == []
+    assert queue.timeouts[2] == 1000.0
+
+
+def test_idle_unload_waits_for_a_prompt_before_unloading(monkeypatch) -> None:
+    monkeypatch.setattr(main.execution, "PromptExecutor", Executor)
+    monkeypatch.setattr(main.args, "unload_models_after_idle", 60.0)
+    clock = Clock()
+    monkeypatch.setattr(main.time, "perf_counter", clock)
+    unloads: list[float] = []
+    monkeypatch.setattr(main.comfy.model_management, "unload_all_models", lambda: unloads.append(clock.now))
+    timeouts: list[float | None] = []
+
+    class EmptyQueue(IdleQueue):
+        def get(self, timeout=None):
+            timeouts.append(timeout)
+            if len(timeouts) > 2:  # the third call ends the loop
+                raise LoopEscape("prompt worker requested another item")
+            clock.now += 1000.0
+            return None
+
+    with pytest.raises(LoopEscape):
+        main.prompt_worker(EmptyQueue(clock, []), Server(), GcAssetManager())
+
+    assert unloads == []
+    assert timeouts == [1000.0, 1000.0, 1000.0]
