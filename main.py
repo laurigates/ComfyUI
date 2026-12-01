@@ -362,12 +362,16 @@ def prompt_worker(q, server_instance, asset_manager):
     need_gc = False
     gc_collect_interval = 10.0
     background_scan_paused = False
+    unload_after_idle = args.unload_models_after_idle
+    idle_unload_at = None
 
     while True:
         try:
             timeout = 1000.0
             if need_gc:
                 timeout = max(gc_collect_interval - (current_time - last_gc_collect), 0.0)
+            if idle_unload_at is not None:
+                timeout = min(timeout, max(idle_unload_at - time.perf_counter(), 0.0))
 
             queue_item = q.get(timeout=timeout)
             if queue_item is not None:
@@ -404,6 +408,8 @@ def prompt_worker(q, server_instance, asset_manager):
 
                 current_time = time.perf_counter()
                 execution_time = current_time - execution_start_time
+                if unload_after_idle is not None:
+                    idle_unload_at = current_time + unload_after_idle
 
                 # Log Time in a more readable way after 10 minutes
                 if execution_time > 600:
@@ -423,6 +429,13 @@ def prompt_worker(q, server_instance, asset_manager):
                 comfy.model_management.unload_all_models()
                 need_gc = True
                 last_gc_collect = 0
+                idle_unload_at = None
+            elif queue_item is None and idle_unload_at is not None and time.perf_counter() >= idle_unload_at:
+                logging.info("Queue idle for {:.0f} seconds, unloading models".format(unload_after_idle))
+                comfy.model_management.unload_all_models()
+                need_gc = True
+                last_gc_collect = 0
+                idle_unload_at = None
 
             if free_memory:
                 e.reset()
